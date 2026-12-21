@@ -1,5 +1,8 @@
 exports.handler = async (event) => {
-  const backend = (process.env.BACKEND_URL || 'https://api.madison88.com').replace(/\/$/, '');
+  const configuredBackend = process.env.BACKEND_URL || 'https://api.madison88.com';
+  const backend = configuredBackend.endsWith('/')
+    ? configuredBackend.slice(0, -1)
+    : configuredBackend;
 
   // Support both path-based (/:splat) and query-based (?path=) routing
   let apiPath = '';
@@ -9,7 +12,7 @@ exports.handler = async (event) => {
     const fnPrefix = '/.netlify/functions/proxy-api';
     apiPath = event.path.startsWith(fnPrefix)
       ? event.path.slice(fnPrefix.length + 1)
-      : event.path.replace(/^\//, '');
+      : (event.path.startsWith('/') ? event.path.slice(1) : event.path);
   }
 
   // Strip /api prefix if present to avoid doubling (/api/api/auth/login)
@@ -21,7 +24,8 @@ exports.handler = async (event) => {
   query.delete('path');
   const isUpload = apiPath.startsWith('uploads/');
   const isSocket = apiPath === 'socket.io' || apiPath.startsWith('socket.io/');
-  const target = `${backend}${isUpload || isSocket ? '' : '/api'}/${apiPath}${query.toString() ? `?${query}` : ''}`;
+  const isHealth = apiPath === 'health';
+  const target = `${backend}${isUpload || isSocket || isHealth ? '' : '/api'}/${apiPath}${query.toString() ? `?${query}` : ''}`;
 
   console.log('[proxy-api]', { method: event.httpMethod, rawPath: event.path, apiPath, target });
 
@@ -30,7 +34,26 @@ exports.handler = async (event) => {
   const init = { method: event.httpMethod, headers, redirect: 'follow' };
   if (!['GET', 'HEAD'].includes(event.httpMethod)) init.body = event.isBase64Encoded
     ? Buffer.from(event.body || '', 'base64') : (event.body || '');
-  const response = await fetch(target, init);
+  let response;
+  try {
+    response = await fetch(target, init);
+  } catch (error) {
+    console.error('[proxy-api] upstream fetch failed', {
+      target,
+      error: error?.message || String(error),
+    });
+    return {
+      statusCode: 502,
+      headers: {
+        'content-type': 'application/json; charset=utf-8',
+        'cache-control': 'no-store',
+      },
+      body: JSON.stringify({
+        status: 'error',
+        message: 'Unable to reach the ITSM backend',
+      }),
+    };
+  }
   const responseHeaders = Object.fromEntries(response.headers.entries());
   const combinedSetCookie = response.headers.get('set-cookie');
   const setCookies = typeof response.headers.getSetCookie === 'function'
